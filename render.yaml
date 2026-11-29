@@ -1,7 +1,7 @@
 services:
   - type: web
-    runtime: static
+    runtime: docker
     name: golftrace
-    buildCommand: echo "No build step required"
-    staticPublishPath: .
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
     pullRequestPreviewsEnabled: true

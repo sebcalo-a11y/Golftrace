@@ -8,6 +8,6 @@ Open `index.html` in a modern browser, or serve the repository folder with any s
 
 ## Deploy with Render
 
-This repository includes a Render Blueprint (`render.yaml`). In Render, choose **New → Blueprint**, connect the `sebcalo-a11y/Golftrace` GitHub repository, and apply the `golftrace` static site. Render will publish the root folder and redeploy when changes are pushed to the connected branch.
+This repository includes a Dockerfile and a Render Blueprint (`render.yaml`). In Render, choose **New → Blueprint**, connect the `sebcalo-a11y/Golftrace` GitHub repository, and apply the `golftrace` web service. Render builds the Docker image and redeploys when changes are pushed to the connected branch.
 
-You can also create a **Static Site** manually with the repository's `main` branch, no build command, and `.` as the publish directory.
+You can also create a **Web Service** manually and choose **Docker** as the runtime. The included Dockerfile serves the app with Nginx on port 80.
