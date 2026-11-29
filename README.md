@@ -1,13 +1,13 @@
 # Fairway — Ball Flight Studio
 
-A browser based golf ball flight tracker. Upload a clip, click the ball to set its starting point, then play the video to trace its path. Video processing happens in your browser; the video file is not uploaded.
+A golf ball flight tracker. Upload a clip and the detector scans every decoded video frame to find the ball and draw its path. Detections run on the server; the uploaded clip is held in a temporary file during processing and deleted when processing ends.
 
 ## Run it locally
 
-Open `index.html` in a modern browser, or serve the repository folder with any static file server.
+Build and run the container locally with `docker build -t golftrace .` followed by `docker run --rm -p 10000:10000 golftrace`, then open `http://localhost:10000`.
 
 ## Deploy with Render
 
-This repository includes a Dockerfile and a Render Blueprint (`render.yaml`). In Render, choose **New → Blueprint**, connect the `sebcalo-a11y/Golftrace` GitHub repository, and apply the `golftrace` web service. Render builds the Docker image and redeploys when changes are pushed to the connected branch.
+This repository includes a Dockerfile and a Render Blueprint (`render.yaml`). In Render, choose **New → Blueprint**, connect the `sebcalo-a11y/Golftrace` GitHub repository, and apply the `golftrace` web service. Render builds the Docker image and redeploys when changes are pushed to the connected branch. The image downloads the Apache-2.0 golf-ball ONNX model from Hugging Face during the build.
 
-You can also create a **Web Service** manually and choose **Docker** as the runtime. The included Dockerfile serves the app with Nginx on port 80.
+You can also create a **Web Service** manually and choose **Docker** as the runtime. The container serves the app and runs the frame-by-frame detector API.
