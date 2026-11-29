@@ -1,0 +1,7 @@
+services:
+  - type: web
+    runtime: static
+    name: golftrace
+    buildCommand: echo "No build step required"
+    staticPublishPath: .
+    pullRequestPreviewsEnabled: true
