@@ -36,12 +36,19 @@ jobs:
       - name: Package desktop app
         shell: bash
         run: |
-          if [[ "$RUNNER_OS" == "Windows" ]]; then SEP=';'; else SEP=':'; fi
+          if [[ "$RUNNER_OS" == "Windows" ]]; then
+            SEP=';'
+            WEBVIEW_BACKEND='webview.platforms.winforms'
+          else
+            SEP=':'
+            WEBVIEW_BACKEND='webview.platforms.cocoa'
+          fi
           python -m PyInstaller --clean --noconfirm --windowed --onedir \
             --name Fairway \
             --add-data "index.html${SEP}." \
             --add-data "models/best.onnx${SEP}models" \
             --collect-all onnxruntime \
+            --hidden-import "$WEBVIEW_BACKEND" \
             --hidden-import uvicorn.logging \
             --hidden-import uvicorn.loops.auto \
             --hidden-import uvicorn.protocols.http.auto \
