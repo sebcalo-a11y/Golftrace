@@ -1,7 +1,0 @@
-services:
-  - type: web
-    runtime: docker
-    name: golftrace
-    dockerfilePath: ./Dockerfile
-    dockerContext: .
-    pullRequestPreviewsEnabled: true

@@ -1,13 +1,37 @@
-# Fairway — Ball Flight Studio
+# Fairway
 
-A golf ball flight tracker. Upload a clip and the detector scans every decoded video frame to find the ball and draw its path. Detections run on the server; the uploaded clip is held in a temporary file during processing and deleted when processing ends.
+Fairway is a free golf ball flight tracker for Windows and Mac. It scans every decoded frame of a video and draws the detected ball path in red. Video processing runs on the user's computer; clips are not uploaded.
 
-## Run it locally
+## What it includes
 
-Build and run the container locally with `docker build -t golftrace .` followed by `docker run --rm -p 10000:10000 golftrace`, then open `http://localhost:10000`.
+- Automatic golf ball detection for every decoded video frame.
+- A continuous path, with interpolated points where the detector misses the ball.
+- A desktop interface for Windows x64, Mac Intel, and Apple Silicon.
+- No accounts, subscriptions, analytics, or cloud video processing.
 
-## Deploy with Render
+Detection can be less reliable when the ball is tiny, heavily blurred, or hidden. The app reports detections and estimated gaps separately.
 
-This repository includes a Dockerfile and a Render Blueprint (`render.yaml`). In Render, choose **New → Blueprint**, connect the `sebcalo-a11y/Golftrace` GitHub repository, and apply the `golftrace` web service. Render builds the Docker image and redeploys when changes are pushed to the connected branch. The image downloads the Apache-2.0 golf-ball ONNX model from Hugging Face during the build.
+## Run from source
 
-You can also create a **Web Service** manually and choose **Docker** as the runtime. The container serves the app and runs the frame-by-frame detector API.
+Python 3.11 is recommended. Install the project dependencies and launch the local desktop window:
+
+```sh
+python -m venv .venv
+source .venv/bin/activate  # Windows: .venv\Scripts\activate
+python -m pip install -r requirements-desktop.txt
+python desktop_app.py
+```
+
+The app starts a local-only tracking service on `127.0.0.1` while its window is open. Uploaded clips are kept in a temporary file during analysis and deleted afterwards.
+
+## Build downloads
+
+The GitHub Actions workflow builds Windows x64, Mac Intel, and Apple Silicon packages when a version tag is pushed. To publish a release, push a tag such as `v0.1.0`; the workflow attaches the downloadable ZIP files to that GitHub Release. Builds are unsigned, so Windows or macOS may show a first-run security prompt.
+
+## Website
+
+The public product website is in `website/`. It is a static Cloudflare Pages site with no build step. Connect this GitHub repository to Cloudflare Pages, use the repository root, leave the build command empty, and set the output directory to `website` (also described in `wrangler.toml`).
+
+## Model
+
+The bundled ONNX detector is [Golf Ball Tracker for Mobile Phone Camera](https://huggingface.co/notjulietxd/golf-ball-tracker), by ML Intern, licensed Apache-2.0. Its license is included at `models/LICENSE.txt`. The model card reports 81.2% mAP50 on its test set and notes that distant balls and strong motion blur can reduce accuracy.

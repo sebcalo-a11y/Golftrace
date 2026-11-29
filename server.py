@@ -1,4 +1,5 @@
 import os
+import sys
 import tempfile
 from pathlib import Path
 
@@ -8,8 +9,8 @@ import onnxruntime as ort
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse
 
-ROOT = Path(__file__).parent
-MODEL_PATH = ROOT / "best.onnx"
+ROOT = Path(getattr(sys, "_MEIPASS", Path(__file__).parent))
+MODEL_PATH = ROOT / "models" / "best.onnx"
 MODEL_SIZE = 640
 MAX_UPLOAD_BYTES = 250 * 1024 * 1024
 
@@ -27,6 +28,11 @@ def load_model():
 @app.get("/")
 def index():
     return FileResponse(ROOT / "index.html")
+
+
+@app.get("/health")
+def health():
+    return {"ready": session is not None}
 
 
 def detect(frame, confidence_floor):
