@@ -1,6 +1,7 @@
 import os
 import sys
 import tempfile
+import asyncio
 from pathlib import Path
 
 import cv2
@@ -16,6 +17,7 @@ MAX_UPLOAD_BYTES = 250 * 1024 * 1024
 
 app = FastAPI(title="Fairway Ball Tracker")
 session = None
+tracking_progress = {}
 
 
 @app.on_event("startup")
@@ -33,6 +35,11 @@ def index():
 @app.get("/health")
 def health():
     return {"ready": session is not None}
+
+
+@app.get("/api/track/progress/{job_id}")
+def track_progress(job_id: str):
+    return tracking_progress.get(job_id, {"state": "waiting", "processed": 0, "total": 0, "detectedCount": 0, "trace": []})
 
 
 def detect(frame, confidence_floor):
@@ -146,7 +153,7 @@ def fill_missing(points):
 
 
 @app.post("/api/track")
-async def track_video(video: UploadFile = File(...), sensitivity: int = Form(65)):
+async def track_video(video: UploadFile = File(...), sensitivity: int = Form(65), job_id: str = Form(...)):
     suffix = Path(video.filename or "video.mp4").suffix or ".mp4"
     temp_path = None
     try:
@@ -169,6 +176,8 @@ async def track_video(video: UploadFile = File(...), sensitivity: int = Form(65)
         points = []
         history = []
         frame_index = 0
+        update_every = max(1, frame_count // 100)
+        tracking_progress[job_id] = {"state": "scanning", "processed": 0, "total": frame_count, "detectedCount": 0, "trace": []}
         confidence_floor = max(0.003, 0.03 - max(0, min(100, sensitivity)) * 0.00025)
         while True:
             ok, frame = capture.read()
@@ -182,7 +191,23 @@ async def track_video(video: UploadFile = File(...), sensitivity: int = Form(65)
             else:
                 points.append(None)
             frame_index += 1
+            if frame_index % update_every == 0:
+                sample_step = max(1, (len(history) + 239) // 240)
+                sample = history[::sample_step]
+                if history and (not sample or sample[-1] != history[-1]):
+                    sample.append(history[-1])
+                tracking_progress[job_id] = {
+                    "state": "scanning",
+                    "processed": frame_index,
+                    "total": frame_count,
+                    "detectedCount": len(history),
+                    "trace": [{"x": round(x, 2), "y": round(y, 2), "t": i / fps} for i, (x, y), _ in sample],
+                }
+                await asyncio.sleep(0)
         capture.release()
+        progress = tracking_progress.get(job_id, {})
+        progress.update({"state": "complete", "processed": frame_index, "total": frame_index})
+        tracking_progress[job_id] = progress
         if not points:
             raise HTTPException(status_code=422, detail="No frames could be decoded from this video.")
         if not any(point is not None for point in points):
@@ -204,9 +229,13 @@ async def track_video(video: UploadFile = File(...), sensitivity: int = Form(65)
                 for i, point in enumerate(points)
             ],
         }
-    except HTTPException:
+    except HTTPException as exc:
+        if job_id:
+            tracking_progress[job_id] = {"state": "failed", "message": exc.detail}
         raise
     except Exception as exc:
+        if job_id:
+            tracking_progress[job_id] = {"state": "failed", "message": str(exc)}
         raise HTTPException(status_code=500, detail=f"Tracking failed: {exc}") from exc
     finally:
         await video.close()
