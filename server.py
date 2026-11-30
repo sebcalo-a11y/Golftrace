@@ -185,6 +185,11 @@ async def track_video(video: UploadFile = File(...), sensitivity: int = Form(65)
         capture.release()
         if not points:
             raise HTTPException(status_code=422, detail="No frames could be decoded from this video.")
+        if not any(point is not None for point in points):
+            raise HTTPException(
+                status_code=422,
+                detail="The detector could not find the golf ball in this clip. Try a clear, well-lit video with the ball visible after impact.",
+            )
         points = fill_missing(points)
         detected_count = sum(1 for point in points if not point[3])
         return {
