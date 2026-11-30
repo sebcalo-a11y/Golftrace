@@ -63,6 +63,11 @@ def detect_region(frame, confidence_floor, origin_x=0, origin_y=0):
     if pred.shape[1] < 5:
         return []
 
+    # This ONNX model exports xywh normalized to 0..1, unlike the pixel
+    # coordinates used by many YOLO exports. Convert them to model pixels
+    # before undoing letterboxing and mapping detections back to the frame.
+    coordinate_scale = MODEL_SIZE if np.nanmax(np.abs(pred[:, :4])) <= 2.0 else 1.0
+
     scores = pred[:, 4:].max(axis=1)
     candidates = np.flatnonzero(scores >= confidence_floor)
     if len(candidates) == 0:
@@ -70,7 +75,7 @@ def detect_region(frame, confidence_floor, origin_x=0, origin_y=0):
 
     boxes, confidences, centers = [], [], []
     for index in candidates:
-        cx, cy, box_w, box_h = pred[index, :4]
+        cx, cy, box_w, box_h = pred[index, :4] * coordinate_scale
         x1 = (cx - box_w / 2 - left) / scale
         y1 = (cy - box_h / 2 - top) / scale
         x2 = (cx + box_w / 2 - left) / scale
@@ -92,17 +97,18 @@ def detect_region(frame, confidence_floor, origin_x=0, origin_y=0):
 def detect(frame, confidence_floor):
     height, width = frame.shape[:2]
     detections = detect_region(frame, confidence_floor)
-    # The full-frame pass is good at finding nearby balls. Overlapping zoomed
-    # tiles keep a distant ball large enough for the detector to see.
-    if not detections or max(confidence for _, confidence in detections) < 0.25:
-        tile_width = max(1, round(width * 0.56))
-        tile_height = max(1, round(height * 0.56))
-        x_starts = sorted({0, max(0, width - tile_width)})
-        y_starts = sorted({0, max(0, height - tile_height)})
+    # A ball several metres away can be only a couple of pixels in a full
+    # frame. If the full-frame detector is unsure, scan overlapping zoomed
+    # crops so the ball occupies more of the model's 640x640 input.
+    if not detections or max(confidence for _, confidence in detections) < 0.45:
+        # Small tiles magnify a ball that would otherwise disappear during
+        # resizing. Four positions on each axis keep the entire frame covered.
+        tile_width = max(1, round(width * 0.28))
+        tile_height = max(1, round(height * 0.28))
+        x_starts = [round(i * (width - tile_width) / 3) for i in range(4)]
+        y_starts = [round(i * (height - tile_height) / 3) for i in range(4)]
         for y in y_starts:
             for x in x_starts:
-                if len(x_starts) == 1 and len(y_starts) == 1:
-                    continue
                 tile = frame[y:min(height, y + tile_height), x:min(width, x + tile_width)]
                 detections.extend(detect_region(tile, confidence_floor, x, y))
     return detections
@@ -188,20 +194,53 @@ async def track_video(video: UploadFile = File(...), sensitivity: int = Form(95)
         capture = cv2.VideoCapture(temp_path)
         if not capture.isOpened():
             raise HTTPException(status_code=422, detail="Could not read this video format.")
+        raw_width = int(capture.get(cv2.CAP_PROP_FRAME_WIDTH))
+        raw_height = int(capture.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        orientation = 0
+        orientation_meta = getattr(cv2, "CAP_PROP_ORIENTATION_META", None)
+        if orientation_meta is not None:
+            try:
+                orientation = int(round(capture.get(orientation_meta))) % 360
+            except (cv2.error, TypeError, ValueError):
+                orientation = 0
+        orientation_auto = getattr(cv2, "CAP_PROP_ORIENTATION_AUTO", None)
+        if orientation_auto is not None and orientation in (90, 180, 270):
+            try:
+                capture.set(orientation_auto, 1)
+            except cv2.error:
+                pass
+        ok, first_frame = capture.read()
+        if not ok:
+            capture.release()
+            raise HTTPException(status_code=422, detail="No frames could be decoded from this video.")
+        first_height, first_width = first_frame.shape[:2]
+        # Some OpenCV backends expose the rotation metadata but do not apply it
+        # automatically. Rotate those frames once before giving them to YOLO.
+        manual_rotation = orientation in (90, 180, 270) and (
+            first_width == raw_width and first_height == raw_height
+            and (raw_width != raw_height)
+        )
         fps = capture.get(cv2.CAP_PROP_FPS) or 30.0
-        width = int(capture.get(cv2.CAP_PROP_FRAME_WIDTH))
-        height = int(capture.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        width, height = first_width, first_height
+        if manual_rotation and orientation in (90, 270):
+            width, height = first_height, first_width
         frame_count = int(capture.get(cv2.CAP_PROP_FRAME_COUNT))
         points = []
         history = []
         frame_index = 0
         update_every = max(1, frame_count // 100)
         tracking_progress[job_id] = {"state": "scanning", "processed": 0, "total": frame_count, "detectedCount": 0, "trace": []}
-        confidence_floor = max(0.001, 0.020 - max(0, min(100, sensitivity)) * 0.00020)
-        while True:
-            ok, frame = capture.read()
-            if not ok:
-                break
+        sensitivity = max(20, min(95, int(sensitivity)))
+        confidence_floor = 0.15 - sensitivity * 0.00105
+        frame = first_frame
+        while ok:
+            if manual_rotation:
+                if orientation == 90:
+                    frame = cv2.rotate(frame, cv2.ROTATE_90_CLOCKWISE)
+                elif orientation == 180:
+                    frame = cv2.rotate(frame, cv2.ROTATE_180)
+                elif orientation == 270:
+                    frame = cv2.rotate(frame, cv2.ROTATE_90_COUNTERCLOCKWISE)
             selected = choose_track(detect(frame, confidence_floor), history, width, height, frame_index)
             if selected:
                 (x, y), confidence = selected
@@ -223,6 +262,7 @@ async def track_video(video: UploadFile = File(...), sensitivity: int = Form(95)
                     "trace": [{"x": round(x, 2), "y": round(y, 2), "t": i / fps} for i, (x, y), _ in sample],
                 }
                 await asyncio.sleep(0)
+            ok, frame = capture.read()
         capture.release()
         progress = tracking_progress.get(job_id, {})
         progress.update({"state": "complete", "processed": frame_index, "total": frame_index})
