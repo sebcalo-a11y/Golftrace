@@ -42,7 +42,7 @@ def track_progress(job_id: str):
     return tracking_progress.get(job_id, {"state": "waiting", "processed": 0, "total": 0, "detectedCount": 0, "trace": []})
 
 
-def detect(frame, confidence_floor):
+def detect_region(frame, confidence_floor, origin_x=0, origin_y=0):
     height, width = frame.shape[:2]
     scale = min(MODEL_SIZE / width, MODEL_SIZE / height)
     resized_w, resized_h = round(width * scale), round(height * scale)
@@ -81,12 +81,31 @@ def detect(frame, confidence_floor):
             continue
         boxes.append([float(x1), float(y1), float(x2 - x1), float(y2 - y1)])
         confidences.append(float(scores[index]))
-        centers.append(((x1 + x2) / 2, (y1 + y2) / 2))
+        centers.append(((x1 + x2) / 2 + origin_x, (y1 + y2) / 2 + origin_y))
 
     if not boxes:
         return []
-    kept = cv2.dnn.NMSBoxes(boxes, confidences, 0.01, 0.45)
+    kept = cv2.dnn.NMSBoxes(boxes, confidences, confidence_floor, 0.45)
     return [(centers[int(i)], confidences[int(i)]) for i in np.asarray(kept).reshape(-1)]
+
+
+def detect(frame, confidence_floor):
+    height, width = frame.shape[:2]
+    detections = detect_region(frame, confidence_floor)
+    # The full-frame pass is good at finding nearby balls. Overlapping zoomed
+    # tiles keep a distant ball large enough for the detector to see.
+    if not detections or max(confidence for _, confidence in detections) < 0.25:
+        tile_width = max(1, round(width * 0.56))
+        tile_height = max(1, round(height * 0.56))
+        x_starts = sorted({0, max(0, width - tile_width)})
+        y_starts = sorted({0, max(0, height - tile_height)})
+        for y in y_starts:
+            for x in x_starts:
+                if len(x_starts) == 1 and len(y_starts) == 1:
+                    continue
+                tile = frame[y:min(height, y + tile_height), x:min(width, x + tile_width)]
+                detections.extend(detect_region(tile, confidence_floor, x, y))
+    return detections
 
 
 def choose_track(detections, history, frame_width, frame_height, frame_index):
@@ -153,7 +172,7 @@ def fill_missing(points):
 
 
 @app.post("/api/track")
-async def track_video(video: UploadFile = File(...), sensitivity: int = Form(65), job_id: str = Form(...)):
+async def track_video(video: UploadFile = File(...), sensitivity: int = Form(95), job_id: str = Form(...)):
     suffix = Path(video.filename or "video.mp4").suffix or ".mp4"
     temp_path = None
     try:
@@ -178,7 +197,7 @@ async def track_video(video: UploadFile = File(...), sensitivity: int = Form(65)
         frame_index = 0
         update_every = max(1, frame_count // 100)
         tracking_progress[job_id] = {"state": "scanning", "processed": 0, "total": frame_count, "detectedCount": 0, "trace": []}
-        confidence_floor = max(0.003, 0.03 - max(0, min(100, sensitivity)) * 0.00025)
+        confidence_floor = max(0.001, 0.020 - max(0, min(100, sensitivity)) * 0.00020)
         while True:
             ok, frame = capture.read()
             if not ok:

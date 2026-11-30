@@ -1,5 +1,8 @@
 import logging
+import os
 import socket
+import sys
+import tempfile
 import threading
 import time
 import urllib.request
@@ -12,8 +15,20 @@ from server import app
 
 
 def main():
+    if sys.platform == "darwin":
+        log_path = Path.home() / "Library" / "Logs" / "Fairway" / "desktop.log"
+    elif os.name == "nt":
+        log_path = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local")) / "Fairway" / "Logs" / "desktop.log"
+    else:
+        log_path = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local" / "state")) / "fairway" / "desktop.log"
+    try:
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        with log_path.open("a", encoding="utf-8"):
+            pass
+    except OSError:
+        log_path = Path(tempfile.gettempdir()) / "fairway-desktop.log"
     logging.basicConfig(
-        filename=Path.home() / "fairway-desktop.log",
+        filename=log_path,
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(message)s",
     )
