@@ -114,6 +114,235 @@ def detect(frame, confidence_floor):
     return detections
 
 
+def bright_motion_candidates(frame, previous_gray):
+    """Find small white objects that actually moved against the fixed scene."""
+    height, width = frame.shape[:2]
+    sky = frame[:round(height * 0.55)]
+    hsv = cv2.cvtColor(sky, cv2.COLOR_BGR2HSV)
+    gray = cv2.cvtColor(sky, cv2.COLOR_BGR2GRAY)
+    if previous_gray is None:
+        return [], gray
+    changed = cv2.absdiff(gray, previous_gray) > 12
+    mask = ((hsv[:, :, 2] > 215) & (hsv[:, :, 1] < 100) & changed).astype(np.uint8)
+    count, _, stats, centers = cv2.connectedComponentsWithStats(mask, 8)
+    candidates = []
+    for index in range(1, count):
+        x, y, box_w, box_h, area = stats[index]
+        aspect = box_w / max(1, box_h)
+        if 2 <= area <= 250 and max(box_w, box_h) <= 35 and 0.3 <= aspect <= 3:
+            candidates.append((float(centers[index][0]), float(centers[index][1]), int(area)))
+    return candidates, gray
+
+
+def select_ball_motion_track(candidate_frames, frame_width, frame_height):
+    """Choose a sustained, compact moving target; ignore static bright objects."""
+    # In a typical tee video the golfer occupies the near left/lower area;
+    # prefer small moving targets in open flight space above the range.
+    flight_candidates = [
+        [candidate for candidate in candidates
+         if candidate[0] >= frame_width * 0.35 and candidate[1] <= frame_height * 0.32]
+        for candidates in candidate_frames
+    ]
+    if any(flight_candidates):
+        candidate_frames = flight_candidates
+    tracks = []
+    active = []
+    for frame_index, candidates in enumerate(candidate_frames):
+        used_tracks = set()
+        used_candidates = set()
+        pairs = []
+        for track_index in active:
+            path = tracks[track_index]
+            last_frame, last = path[-1]
+            gap = frame_index - last_frame
+            if gap > 3:
+                continue
+            if len(path) > 1:
+                prev_frame, prev = path[-2]
+                steps = max(1, last_frame - prev_frame)
+                vx, vy = (last[0] - prev[0]) / steps, (last[1] - prev[1]) / steps
+            else:
+                vx = vy = 0.0
+            px, py = last[0] + vx * gap, last[1] + vy * gap
+            for candidate_index, candidate in enumerate(candidates):
+                distance = float(np.hypot(candidate[0] - px, candidate[1] - py))
+                if distance <= 30 * gap + 8:
+                    pairs.append((distance, track_index, candidate_index))
+        for _, track_index, candidate_index in sorted(pairs):
+            if track_index in used_tracks or candidate_index in used_candidates:
+                continue
+            tracks[track_index].append((frame_index, candidates[candidate_index]))
+            used_tracks.add(track_index)
+            used_candidates.add(candidate_index)
+        for candidate_index, candidate in enumerate(candidates):
+            if candidate_index not in used_candidates:
+                tracks.append([(frame_index, candidate)])
+                active.append(len(tracks) - 1)
+        active = [index for index in active if frame_index - tracks[index][-1][0] <= 3]
+
+    viable = []
+    for path in tracks:
+        if len(path) < 8:
+            continue
+        start, end = path[0][1], path[-1][1]
+        displacement = float(np.hypot(end[0] - start[0], end[1] - start[1]))
+        if displacement < 30:
+            continue
+        elapsed = max(1, path[-1][0] - path[0][0])
+        speeds = [float(np.hypot(b[1][0] - a[1][0], b[1][1] - a[1][1])) / max(1, b[0] - a[0])
+                  for a, b in zip(path, path[1:])]
+        if not speeds or float(np.median(speeds)) < 0.5 or float(np.median(speeds)) > 80:
+            continue
+        viable.append((len(path) + min(displacement / 40, 4), path))
+    return max(viable, key=lambda item: item[0])[1] if viable else None
+
+
+def extend_ball_motion_track(track, candidate_frames, frame_width, frame_height):
+    """Continue the selected ball through small, slow detections near the arc."""
+    if not track:
+        return track
+    extended = list(track)
+    misses = 0
+    for frame_index in range(extended[-1][0] + 1, len(candidate_frames)):
+        if misses >= 8:
+            break
+        last_frame, last = extended[-1]
+        gap = frame_index - last_frame
+        if len(extended) > 1:
+            prev_frame, prev = extended[-2]
+            steps = max(1, last_frame - prev_frame)
+            vx = (last[0] - prev[0]) / steps
+            vy = (last[1] - prev[1]) / steps
+        else:
+            vx = vy = 0.0
+        predicted_x, predicted_y = last[0] + vx * gap, last[1] + vy * gap
+        nearby = []
+        for candidate in candidate_frames[frame_index]:
+            x, y, _ = candidate
+            if x < frame_width * 0.35 or y > frame_height * 0.32:
+                continue
+            distance = float(np.hypot(x - predicted_x, y - predicted_y))
+            if distance <= 3 * gap + 14:
+                nearby.append((distance, candidate))
+        if nearby:
+            _, candidate = min(nearby, key=lambda item: item[0])
+            extended.append((frame_index, candidate))
+            misses = 0
+        else:
+            misses += 1
+    return extended
+
+
+def extend_ball_motion_track_backward(track, candidate_frames, frame_width, frame_height):
+    """Recover fast launch frames preceding the slower, clearly linked arc."""
+    if len(track) < 6:
+        return track
+    fit = track[:min(12, len(track))]
+    origin = fit[0][0]
+    times = np.asarray([frame_index - origin for frame_index, _ in fit], dtype=float)
+    x_fit = np.polyfit(times, [point[0] for _, point in fit], 2)
+    y_fit = np.polyfit(times, [point[1] for _, point in fit], 2)
+    recovered = []
+    misses = 0
+    for frame_index in range(track[0][0] - 1, max(-1, track[0][0] - 9), -1):
+        gap = track[0][0] - frame_index
+        if misses >= 2:
+            break
+        t = frame_index - origin
+        predicted = (float(np.polyval(x_fit, t)), float(np.polyval(y_fit, t)))
+        nearby = []
+        for candidate in candidate_frames[frame_index]:
+            x, y, area = candidate
+            if x < frame_width * 0.35 or y > frame_height * 0.48:
+                continue
+            distance = float(np.hypot(x - predicted[0], y - predicted[1]))
+            if distance <= 32 * gap:
+                nearby.append((distance, candidate))
+        if not nearby:
+            misses += 1
+            continue
+        _, candidate = min(nearby, key=lambda item: item[0])
+        recovered.append((frame_index, candidate))
+        misses = 0
+    return sorted(recovered + track, key=lambda item: item[0])
+
+
+def tee_ball_candidates(frame, frame_index, frame_width, frame_height):
+    """Find round objects in the lower, central tee area of one frame."""
+    x0, x1 = round(frame_width * 0.35), round(frame_width * 0.62)
+    y0, y1 = round(frame_height * 0.52), round(frame_height * 0.72)
+    roi = frame[y0:y1, x0:x1]
+    gray = cv2.GaussianBlur(cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY), (5, 5), 1.5)
+    circles = cv2.HoughCircles(
+        gray, cv2.HOUGH_GRADIENT, dp=1.2, minDist=22,
+        param1=100, param2=28, minRadius=12, maxRadius=30,
+    )
+    if circles is None:
+        return []
+    candidates = []
+    for circle_x, circle_y, radius in circles[0]:
+        x, y = float(circle_x + x0), float(circle_y + y0)
+        if (frame_width * 0.40 <= x <= frame_width * 0.55
+                and frame_height * 0.58 <= y <= frame_height * 0.68):
+            candidates.append((frame_index, x, y, float(radius)))
+    return candidates
+
+
+def find_tee_ball(candidates, frame_width, frame_height, flight_start):
+    """Choose a persistent stationary, round target before the ball flies."""
+    clusters = []
+    for frame_index, x, y, radius in candidates:
+        if frame_index >= flight_start:
+            continue
+        cluster = min(
+            clusters,
+            key=lambda item: float(np.hypot(item["x"] - x, item["y"] - y)),
+            default=None,
+        )
+        if cluster is None or float(np.hypot(cluster["x"] - x, cluster["y"] - y)) > 28:
+            clusters.append({"x": x, "y": y, "hits": []})
+            cluster = clusters[-1]
+        cluster["hits"].append((frame_index, x, y))
+        count = len(cluster["hits"])
+        cluster["x"] = sum(hit[1] for hit in cluster["hits"]) / count
+        cluster["y"] = sum(hit[2] for hit in cluster["hits"]) / count
+
+    viable = [cluster for cluster in clusters if len(cluster["hits"]) >= 8]
+    if not viable:
+        return None
+    best = max(viable, key=lambda item: len({hit[0] for hit in item["hits"]}))
+    frames = sorted({hit[0] for hit in best["hits"]})
+    return (best["x"], best["y"], frames[0], frames[-1], len(frames), set(frames))
+
+
+def join_tee_and_flight(points, tee_ball, flight_track):
+    """Keep the ball on its tee until impact, then bridge to visible flight."""
+    x, y, first_seen, last_seen, tee_detections, detected_frames = tee_ball
+    first_flight = flight_track[0][0]
+    # The ball is stationary on the tee while the golfer addresses the shot.
+    # Hough detections can be interrupted while the club passes in front of it.
+    for frame_index in range(first_seen, last_seen + 1):
+        points[frame_index] = (x, y, 0.99, frame_index not in detected_frames)
+    for frame_index, (ball_x, ball_y, _) in flight_track:
+        points[frame_index] = (ball_x, ball_y, 0.99, False)
+    # Connect only the short, observed transition from the tee to the first
+    # airborne detections. These points are marked estimated in the response.
+    tee_end = last_seen
+    if 0 < first_flight - tee_end <= 12:
+        start = points[tee_end]
+        end = points[first_flight]
+        span = first_flight - tee_end
+        for frame_index in range(tee_end + 1, first_flight):
+            ratio = (frame_index - tee_end) / span
+            points[frame_index] = (
+                start[0] + (end[0] - start[0]) * ratio,
+                start[1] + (end[1] - start[1]) * ratio,
+                0.0,
+                True,
+            )
+    return tee_detections
+
+
 def choose_track(detections, history, frame_width, frame_height, frame_index):
     if not detections:
         return None
@@ -144,17 +373,15 @@ def choose_track(detections, history, frame_width, frame_height, frame_index):
     if nearby:
         _, center, confidence = max(nearby, key=lambda item: item[0])
         return center, confidence
-    return max(detections, key=lambda item: item[1])
+    return None
 
 
-def fill_missing(points):
+def fill_missing(points, max_gap=4):
     observed = [i for i, point in enumerate(points) if point is not None]
     if not observed:
         return None
-    for frame_index in range(observed[0]):
-        points[frame_index] = (points[observed[0]][0], points[observed[0]][1], 0.0, True)
     for left_index, right_index in zip(observed, observed[1:]):
-        if right_index - left_index <= 1:
+        if right_index - left_index <= 1 or right_index - left_index > max_gap:
             continue
         left, right = points[left_index], points[right_index]
         span = right_index - left_index
@@ -163,17 +390,6 @@ def fill_missing(points):
             x = left[0] + (right[0] - left[0]) * ratio
             y = left[1] + (right[1] - left[1]) * ratio
             points[index] = (x, y, 0.0, True)
-    last = observed[-1]
-    if len(observed) > 1:
-        before = observed[-2]
-        span = max(1, last - before)
-        vx = (points[last][0] - points[before][0]) / span
-        vy = (points[last][1] - points[before][1]) / span
-    else:
-        vx = vy = 0.0
-    for index in range(last + 1, len(points)):
-        gap = index - last
-        points[index] = (points[last][0] + vx * gap, points[last][1] + vy * gap, 0.0, True)
     return points
 
 
@@ -227,11 +443,16 @@ async def track_video(video: UploadFile = File(...), sensitivity: int = Form(95)
         frame_count = int(capture.get(cv2.CAP_PROP_FRAME_COUNT))
         points = []
         history = []
+        motion_candidates = []
+        tee_candidates = []
+        previous_gray = None
         frame_index = 0
         update_every = max(1, frame_count // 100)
         tracking_progress[job_id] = {"state": "scanning", "processed": 0, "total": frame_count, "detectedCount": 0, "trace": []}
         sensitivity = max(20, min(95, int(sensitivity)))
-        confidence_floor = 0.15 - sensitivity * 0.00105
+        # The model produces many weak background guesses. Keep the slider
+        # useful while requiring stronger evidence even at maximum sensitivity.
+        confidence_floor = 0.45 - sensitivity * 0.0021
         frame = first_frame
         while ok:
             if manual_rotation:
@@ -241,6 +462,13 @@ async def track_video(video: UploadFile = File(...), sensitivity: int = Form(95)
                     frame = cv2.rotate(frame, cv2.ROTATE_180)
                 elif orientation == 270:
                     frame = cv2.rotate(frame, cv2.ROTATE_90_COUNTERCLOCKWISE)
+            blobs, previous_gray = bright_motion_candidates(frame, previous_gray)
+            motion_candidates.append(blobs)
+            # The ball is much larger while it is sitting on the tee. Collect
+            # round-object candidates in the tee area so the air track can be
+            # joined back to the start of the shot.
+            if frame_index < max(1, round(frame_count * 0.7)):
+                tee_candidates.extend(tee_ball_candidates(frame, frame_index, width, height))
             selected = choose_track(detect(frame, confidence_floor), history, width, height, frame_index)
             if selected:
                 (x, y), confidence = selected
@@ -258,12 +486,28 @@ async def track_video(video: UploadFile = File(...), sensitivity: int = Form(95)
                     "state": "scanning",
                     "processed": frame_index,
                     "total": frame_count,
-                    "detectedCount": len(history),
-                    "trace": [{"x": round(x, 2), "y": round(y, 2), "t": i / fps} for i, (x, y), _ in sample],
+                    "detectedCount": 0,
+                    "trace": [],
                 }
                 await asyncio.sleep(0)
             ok, frame = capture.read()
         capture.release()
+        ball_track = select_ball_motion_track(motion_candidates, width, height)
+        if ball_track:
+            ball_track = extend_ball_motion_track_backward(ball_track, motion_candidates, width, height)
+            ball_track = extend_ball_motion_track(ball_track, motion_candidates, width, height)
+            points = [None] * frame_index
+            for i, (x, y, _) in ball_track:
+                points[i] = (x, y, 0.99, False)
+            tee_ball = find_tee_ball(tee_candidates, width, height, ball_track[0][0])
+            tee_detections = join_tee_and_flight(points, tee_ball, ball_track) if tee_ball else 0
+            points = fill_missing(points, max_gap=8)
+            sample = [{"x": round(point[0], 2), "y": round(point[1], 2), "t": i / fps}
+                      for i, point in enumerate(points) if point is not None]
+            tracking_progress[job_id] = {
+                "state": "complete", "processed": frame_index, "total": frame_index,
+                "detectedCount": len(ball_track) + tee_detections, "trace": sample,
+            }
         progress = tracking_progress.get(job_id, {})
         progress.update({"state": "complete", "processed": frame_index, "total": frame_index})
         tracking_progress[job_id] = progress
@@ -275,7 +519,7 @@ async def track_video(video: UploadFile = File(...), sensitivity: int = Form(95)
                 detail="The detector could not find the golf ball in this clip. Try a clear, well-lit video with the ball visible after impact.",
             )
         points = fill_missing(points)
-        detected_count = sum(1 for point in points if not point[3])
+        detected_count = sum(1 for point in points if point is not None and not point[3])
         return {
             "width": width,
             "height": height,
@@ -285,7 +529,7 @@ async def track_video(video: UploadFile = File(...), sensitivity: int = Form(95)
             "points": [
                 {"x": round(point[0], 2), "y": round(point[1], 2), "t": i / fps,
                  "confidence": round(point[2], 4), "estimated": point[3]}
-                for i, point in enumerate(points)
+                for i, point in enumerate(points) if point is not None
             ],
         }
     except HTTPException as exc:
