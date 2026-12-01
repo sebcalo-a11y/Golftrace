@@ -54,21 +54,41 @@
   const $ = id => document.getElementById(id);
   const video = $('video'), canvas = $('overlay'), ctx = canvas.getContext('2d'), stage = $('stage');
   const fileInput = $('fileInput'), videoWrap = $('videoWrap');
-  let objectUrl = null, videoFile = null, trail = [], autoResults = false, tracking = false, trackingJobId = null;
+  let objectUrl = null, videoFile = null, trail = [], autoResults = false, tracking = false, trackingJobId = null, playbackFrame = null;
   const fmt = t => { if(!Number.isFinite(t)) return '00:00'; const m=Math.floor(t/60),s=Math.floor(t%60); return `${String(m).padStart(2,'0')}:${String(s).padStart(2,'0')}`; };
   const toast = msg => { const el=$('toast'); el.textContent=msg; el.classList.add('show'); setTimeout(()=>el.classList.remove('show'),2400); };
   const setPlayGlyph = playing => { $('playGlyph').innerHTML = playing ? '<path d="M3 2h2.5v8H3zm4 0h2.5v8H7z"/>' : '<path d="M3 1.5v9l7-4.5z"/>'; $('playButton').setAttribute('aria-label',playing?'Pause':'Play'); };
   function resizeCanvas(){ if(!video.videoWidth) return; canvas.width=video.videoWidth; canvas.height=video.videoHeight;const box=videoWrap.getBoundingClientRect(),scale=Math.min(box.width/video.videoWidth,box.height/video.videoHeight);canvas.style.width=`${video.videoWidth*scale}px`;canvas.style.height=`${video.videoHeight*scale}px`;drawTrail(); }
+  function pointAtTime(time){
+    if(!trail.length||time<trail[0].t||time>trail[trail.length-1].t)return null;
+    let low=0,high=trail.length-1;
+    while(low<high){const middle=(low+high)>>1;if(trail[middle].t<time)low=middle+1;else high=middle;}
+    const right=trail[low];if(right.t===time||low===0)return right;
+    const left=trail[low-1],after=trail[Math.min(low+1,trail.length-1)],before=trail[Math.max(low-2,0)];
+    const span=right.t-left.t,amount=span?(time-left.t)/span:0;
+    const smooth=(a,b,c,d,t)=>{
+      const value=.5*((2*b)+(-a+c)*t+(2*a-5*b+4*c-d)*t*t+(-a+3*b-3*c+d)*t*t*t);
+      return Math.max(Math.min(b,c),Math.min(Math.max(b,c),value));
+    };
+    return {x:smooth(before.x,left.x,right.x,after.x,amount),y:smooth(before.y,left.y,right.y,after.y,amount),t:time};
+  }
+  function playbackTrail(time,max){
+    const points=trail.filter(point=>point.t<=time);
+    const current=pointAtTime(time);
+    if(current&&(!points.length||current.t>points[points.length-1].t))points.push(current);
+    return max===10?points:points.filter(point=>point.t>=time-max);
+  }
   function drawTrail(){
     if(!canvas.width) return; ctx.clearRect(0,0,canvas.width,canvas.height);
-    const max=Number($('trailLength').value), pts=tracking?trail:(autoResults?trail.filter(p=>p.t<=video.currentTime+.04&&(max===10||p.t>=video.currentTime-max)):[]);
-    if(pts.length>1){ ctx.save(); ctx.lineCap='round';ctx.lineJoin='round';ctx.strokeStyle='#f34e3e';ctx.lineWidth=Math.max(3,canvas.width/400);if($('glowToggle').checked){ctx.shadowColor='#ff493d';ctx.shadowBlur=18}ctx.beginPath();pts.forEach((p,i)=>i?ctx.lineTo(p.x,p.y):ctx.moveTo(p.x,p.y));ctx.stroke();ctx.restore(); }
-    const point=autoResults&&pts.length?pts[pts.length-1]:null;
+    const max=Number($('trailLength').value), pts=tracking?trail:(autoResults?playbackTrail(video.currentTime,max):[]);
+    if(pts.length>1){ ctx.save(); ctx.lineCap='round';ctx.lineJoin='round';ctx.strokeStyle='#f34e3e';ctx.lineWidth=Math.max(3,canvas.width/400);if($('glowToggle').checked){ctx.shadowColor='#ff493d';ctx.shadowBlur=18}ctx.beginPath();ctx.moveTo(pts[0].x,pts[0].y);for(let i=1;i<pts.length-1;i++){const midX=(pts[i].x+pts[i+1].x)/2,midY=(pts[i].y+pts[i+1].y)/2;ctx.quadraticCurveTo(pts[i].x,pts[i].y,midX,midY)}ctx.lineTo(pts[pts.length-1].x,pts[pts.length-1].y);ctx.stroke();ctx.restore(); }
+    const point=autoResults?pointAtTime(video.currentTime):null;
     if(point){ctx.save();ctx.fillStyle='#f34e3e';ctx.strokeStyle='#fff';ctx.lineWidth=Math.max(2,canvas.width/800);ctx.shadowColor='#ff493d';ctx.shadowBlur=12;ctx.beginPath();ctx.arc(point.x,point.y,Math.max(5,canvas.width/190),0,Math.PI*2);ctx.fill();ctx.shadowBlur=0;ctx.stroke();ctx.restore();}
   }
   function loadVideo(file){ if(!file) return; if(!file.type.startsWith('video/')){toast('Choose a video file to get started.');return;} if(objectUrl)URL.revokeObjectURL(objectUrl);videoFile=file;objectUrl=URL.createObjectURL(file);video.src=objectUrl;video.load();trail=[];autoResults=false;$('trackingStatus').textContent='READY';$('trackingStatus').classList.remove('live');$('ballStatus').textContent='READY';$('trackCopy').textContent='Loading your video. Automatic frame-by-frame tracking will start as soon as it is ready.';$('trackButtonText').textContent='Waiting for video…';$('trackButton').disabled=true;$('resetButton').hidden=true;$('scanProgress').hidden=true;['carryMetric','flightMetric','gapMetric','fpsMetric'].forEach(id=>{$(id).textContent='—';$(id).className='muted'}); $('fileName').querySelector('span').textContent=file.name; $('stage').classList.add('has-video');videoWrap.classList.add('active');$('controls').classList.add('show');$('replaceButton').hidden=false;$('exportButton').disabled=false;$('tip').textContent='AUTOMATIC BALL DETECTION · EVERY FRAME';video.addEventListener('loadedmetadata',()=>{resizeCanvas();$('duration').textContent=fmt(video.duration);$('scrubber').value=0;$('trackButton').disabled=false;runTracking();},{once:true});video.addEventListener('error',()=>{ $('trackButton').disabled=true; $('trackCopy').textContent='This video could not be opened. Try an MP4 or MOV file.'; toast('This video could not be opened. Try an MP4 or MOV file.');},{once:true}); }
   $('uploadButton').onclick=()=>fileInput.click();$('replaceButton').onclick=()=>fileInput.click();fileInput.onchange=e=>loadVideo(e.target.files[0]);
-  $('playButton').onclick=()=>video.paused?video.play():video.pause(); video.onplay=()=>setPlayGlyph(true);video.onpause=()=>setPlayGlyph(false);
+  function animatePlayback(){drawTrail();if(!video.paused&&!video.ended)playbackFrame=requestAnimationFrame(animatePlayback);else playbackFrame=null}
+  $('playButton').onclick=()=>video.paused?video.play():video.pause(); video.onplay=()=>{setPlayGlyph(true);if(playbackFrame===null)playbackFrame=requestAnimationFrame(animatePlayback)};video.onpause=()=>{setPlayGlyph(false);if(playbackFrame!==null){cancelAnimationFrame(playbackFrame);playbackFrame=null}drawTrail()};
   $('scrubber').oninput=e=>{if(Number.isFinite(video.duration))video.currentTime=Number(e.target.value)/1000*video.duration};video.ontimeupdate=()=>{if(Number.isFinite(video.duration))$('scrubber').value=video.currentTime/video.duration*1000;$('currentTime').textContent=fmt(video.currentTime);drawTrail()};
   $('muteButton').onclick=()=>{video.muted=!video.muted;$('muteButton').style.opacity=video.muted?'.45':'1'};$('fullscreenButton').onclick=()=>{if(stage.requestFullscreen)stage.requestFullscreen()};
   $('sensitivity').oninput=e=>$('sensitivityValue').textContent=e.target.value+'%';$('trailLength').oninput=e=>{$('trailValue').textContent=e.target.value==='10'?'Full flight':e.target.value+' sec';drawTrail()};$('glowToggle').onchange=drawTrail;

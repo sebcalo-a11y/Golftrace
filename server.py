@@ -91,60 +91,82 @@ def detect_region(frame, confidence_floor, origin_x=0, origin_y=0):
     if not boxes:
         return []
     kept = cv2.dnn.NMSBoxes(boxes, confidences, confidence_floor, 0.45)
-    return [(centers[int(i)], confidences[int(i)]) for i in np.asarray(kept).reshape(-1)]
+    selected = []
+    for raw_index in np.asarray(kept).reshape(-1):
+        index = int(raw_index)
+        selected.append((centers[index], confidences[index], boxes[index][2], boxes[index][3]))
+    return selected
 
 
 def detect(frame, confidence_floor):
     height, width = frame.shape[:2]
     detections = detect_region(frame, confidence_floor)
     # A ball several metres away can be only a couple of pixels in a full
-    # frame. If the full-frame detector is unsure, scan overlapping zoomed
-    # crops so the ball occupies more of the model's 640x640 input.
-    if not detections or max(confidence for _, confidence in detections) < 0.45:
-        # Small tiles magnify a ball that would otherwise disappear during
-        # resizing. Four positions on each axis keep the entire frame covered.
-        tile_width = max(1, round(width * 0.28))
-        tile_height = max(1, round(height * 0.28))
-        x_starts = [round(i * (width - tile_width) / 3) for i in range(4)]
-        y_starts = [round(i * (height - tile_height) / 3) for i in range(4)]
+    # frame. Big background guesses must not prevent the zoomed scan: only a
+    # confident, ball-sized box counts as evidence that the full-frame pass
+    # has already found a useful target.
+    compact = [confidence for _, confidence, box_w, box_h in detections
+               if box_w * box_h <= width * height * 0.0015]
+    if not compact or max(compact) < 0.55:
+        # Overlapping tiles magnify distant balls and cover portrait, landscape,
+        # and off-centre camera views. The full-frame pass above still handles
+        # closer balls; the tile pass is the small-ball recovery path.
+        tile_width = max(1, round(width * 0.55))
+        tile_height = max(1, round(height * 0.55))
+        x_starts = [0, width - tile_width]
+        y_starts = [0, height - tile_height]
         for y in y_starts:
             for x in x_starts:
                 tile = frame[y:min(height, y + tile_height), x:min(width, x + tile_width)]
                 detections.extend(detect_region(tile, confidence_floor, x, y))
-    return detections
+    if len(detections) < 2:
+        return detections
+    # Tiled scans overlap. Merge duplicate boxes from adjacent tiles before
+    # temporal tracking so one ball cannot become several competing tracks.
+    kept = []
+    for candidate in sorted(detections, key=lambda item: item[1], reverse=True):
+        (cx, cy), confidence, box_w, box_h = candidate
+        box = (cx - box_w / 2, cy - box_h / 2, cx + box_w / 2, cy + box_h / 2)
+        duplicate = False
+        for other in kept:
+            (ox, oy), _, ow, oh = other
+            other_box = (ox - ow / 2, oy - oh / 2, ox + ow / 2, oy + oh / 2)
+            iw = max(0.0, min(box[2], other_box[2]) - max(box[0], other_box[0]))
+            ih = max(0.0, min(box[3], other_box[3]) - max(box[1], other_box[1]))
+            intersection = iw * ih
+            union = box_w * box_h + ow * oh - intersection
+            if union > 0 and intersection / union > 0.45:
+                duplicate = True
+                break
+        if not duplicate:
+            kept.append(candidate)
+    return kept
 
 
 def bright_motion_candidates(frame, previous_gray):
-    """Find small white objects that actually moved against the fixed scene."""
+    """Find compact bright objects moving anywhere in the image."""
     height, width = frame.shape[:2]
-    sky = frame[:round(height * 0.55)]
-    hsv = cv2.cvtColor(sky, cv2.COLOR_BGR2HSV)
-    gray = cv2.cvtColor(sky, cv2.COLOR_BGR2GRAY)
+    hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
     if previous_gray is None:
         return [], gray
     changed = cv2.absdiff(gray, previous_gray) > 12
-    mask = ((hsv[:, :, 2] > 215) & (hsv[:, :, 1] < 100) & changed).astype(np.uint8)
+    brightness_floor = max(145, min(215, int(np.percentile(hsv[:, :, 2], 98)) - 20))
+    mask = ((hsv[:, :, 2] > brightness_floor) & (hsv[:, :, 1] < 140) & changed).astype(np.uint8)
     count, _, stats, centers = cv2.connectedComponentsWithStats(mask, 8)
     candidates = []
+    max_dimension = max(16, min(60, round(float(np.hypot(width, height)) * 0.015)))
+    max_area = round(250 * (max_dimension / 35) ** 2)
     for index in range(1, count):
         x, y, box_w, box_h, area = stats[index]
         aspect = box_w / max(1, box_h)
-        if 2 <= area <= 250 and max(box_w, box_h) <= 35 and 0.3 <= aspect <= 3:
+        if 2 <= area <= max_area and max(box_w, box_h) <= max_dimension and 0.3 <= aspect <= 3:
             candidates.append((float(centers[index][0]), float(centers[index][1]), int(area)))
     return candidates, gray
 
 
-def select_ball_motion_track(candidate_frames, frame_width, frame_height):
-    """Choose a sustained, compact moving target; ignore static bright objects."""
-    # In a typical tee video the golfer occupies the near left/lower area;
-    # prefer small moving targets in open flight space above the range.
-    flight_candidates = [
-        [candidate for candidate in candidates
-         if candidate[0] >= frame_width * 0.35 and candidate[1] <= frame_height * 0.32]
-        for candidates in candidate_frames
-    ]
-    if any(flight_candidates):
-        candidate_frames = flight_candidates
+def select_ball_motion_track(candidate_frames, frame_width, frame_height, model_history=None):
+    """Choose a sustained moving target, anchored to the ball model when possible."""
     tracks = []
     active = []
     for frame_index, candidates in enumerate(candidate_frames):
@@ -181,6 +203,9 @@ def select_ball_motion_track(candidate_frames, frame_width, frame_height):
         active = [index for index in active if frame_index - tracks[index][-1][0] <= 3]
 
     viable = []
+    anchored = []
+    diagonal = float(np.hypot(frame_width, frame_height))
+    anchor_radius = max(30.0, diagonal * 0.025)
     for path in tracks:
         if len(path) < 8:
             continue
@@ -193,11 +218,34 @@ def select_ball_motion_track(candidate_frames, frame_width, frame_height):
                   for a, b in zip(path, path[1:])]
         if not speeds or float(np.median(speeds)) < 0.5 or float(np.median(speeds)) > 80:
             continue
-        viable.append((len(path) + min(displacement / 40, 4), path))
-    return max(viable, key=lambda item: item[0])[1] if viable else None
+        split = max(1, len(speeds) // 3)
+        launch_speed = float(np.median(speeds[:split]))
+        late_speed = float(np.median(speeds[-split:]))
+        slowdown = max(0.0, min(5.0, launch_speed / (late_speed + 1.0) - 1.0))
+        median_area = float(np.median([point[2] for _, point in path]))
+        score = (len(path) + min(displacement / 40, 4)
+                 + 8 * np.log1p(median_area) + 15 * slowdown)
+        viable.append((score, path))
+        if model_history:
+            matches = []
+            for frame_index, center, confidence in model_history:
+                if confidence < 0.35:
+                    continue
+                nearby = [(float(np.hypot(point[0] - center[0], point[1] - center[1])),
+                           abs(index - frame_index))
+                          for index, point in path if abs(index - frame_index) <= 8]
+                if nearby:
+                    distance, frame_gap = min(nearby, key=lambda item: item[0] + item[1] * anchor_radius / 8)
+                    if distance <= anchor_radius:
+                        matches.append((distance + frame_gap * anchor_radius / 8, frame_index))
+            if len({frame for _, frame in matches}) >= 2:
+                anchor_distance, _ = min(matches)
+                anchored.append((score + 1000 + min(100, len(matches) * 5) - anchor_distance, path))
+    ranked = anchored if anchored else viable
+    return max(ranked, key=lambda item: item[0])[1] if ranked else None
 
 
-def extend_ball_motion_track(track, candidate_frames, frame_width, frame_height):
+def extend_ball_motion_track(track, candidate_frames, frame_width, frame_height, model_anchors=None):
     """Continue the selected ball through small, slow detections near the arc."""
     if not track:
         return track
@@ -217,12 +265,18 @@ def extend_ball_motion_track(track, candidate_frames, frame_width, frame_height)
             vx = vy = 0.0
         predicted_x, predicted_y = last[0] + vx * gap, last[1] + vy * gap
         nearby = []
+        if model_anchors:
+            diagonal = float(np.hypot(frame_width, frame_height))
+            for anchor_frame, center, confidence in model_anchors:
+                if anchor_frame != frame_index or confidence < 0.45:
+                    continue
+                distance = float(np.hypot(center[0] - predicted_x, center[1] - predicted_y))
+                if distance <= max(30.0, diagonal * 0.045 * gap):
+                    nearby.append((distance - confidence * 12, (center[0], center[1], 250)))
         for candidate in candidate_frames[frame_index]:
             x, y, _ = candidate
-            if x < frame_width * 0.35 or y > frame_height * 0.32:
-                continue
             distance = float(np.hypot(x - predicted_x, y - predicted_y))
-            if distance <= 3 * gap + 14:
+            if distance <= 3 * gap + 14 and not nearby:
                 nearby.append((distance, candidate))
         if nearby:
             _, candidate = min(nearby, key=lambda item: item[0])
@@ -233,7 +287,7 @@ def extend_ball_motion_track(track, candidate_frames, frame_width, frame_height)
     return extended
 
 
-def extend_ball_motion_track_backward(track, candidate_frames, frame_width, frame_height):
+def extend_ball_motion_track_backward(track, candidate_frames, frame_width, frame_height, model_anchors=None):
     """Recover fast launch frames preceding the slower, clearly linked arc."""
     if len(track) < 6:
         return track
@@ -251,12 +305,18 @@ def extend_ball_motion_track_backward(track, candidate_frames, frame_width, fram
         t = frame_index - origin
         predicted = (float(np.polyval(x_fit, t)), float(np.polyval(y_fit, t)))
         nearby = []
+        if model_anchors:
+            diagonal = float(np.hypot(frame_width, frame_height))
+            for anchor_frame, center, confidence in model_anchors:
+                if anchor_frame != frame_index or confidence < 0.45:
+                    continue
+                distance = float(np.hypot(center[0] - predicted[0], center[1] - predicted[1]))
+                if distance <= max(30.0, diagonal * 0.045 * gap):
+                    nearby.append((distance - confidence * 12, (center[0], center[1], 250)))
         for candidate in candidate_frames[frame_index]:
             x, y, area = candidate
-            if x < frame_width * 0.35 or y > frame_height * 0.48:
-                continue
             distance = float(np.hypot(x - predicted[0], y - predicted[1]))
-            if distance <= 32 * gap:
+            if distance <= 32 * gap and not nearby:
                 nearby.append((distance, candidate))
         if not nearby:
             misses += 1
@@ -346,9 +406,33 @@ def join_tee_and_flight(points, tee_ball, flight_track):
 def choose_track(detections, history, frame_width, frame_height, frame_index):
     if not detections:
         return None
+    frame_area = max(1.0, float(frame_width * frame_height))
+
+    def candidate_score(detection):
+        center, confidence = detection[:2]
+        if len(detection) >= 4:
+            box_w, box_h = detection[2:4]
+            area_fraction = max(0.0, float(box_w * box_h) / frame_area)
+            # The ball is a compact object; very large high-confidence boxes
+            # are usually the golfer or range fixtures in this model's output.
+            size_penalty = min(0.85, max(0.0, (np.sqrt(area_fraction) - 0.012) * 3.0))
+            confidence = max(0.0, float(confidence) - size_penalty)
+        return center, float(confidence)
+
+    candidates = [candidate_score(detection) for detection in detections]
     previous = [item for item in history if item is not None]
     if not previous:
-        return max(detections, key=lambda item: item[1])
+        return max(candidates, key=lambda item: item[1])
+
+    # A ball can move hundreds of pixels between frames at impact. A compact,
+    # high-confidence ball box is strong enough to reacquire globally instead
+    # of being rejected by the position gate around the pre-swing location.
+    compact_confident = [candidate_score(detection) for detection in detections
+                         if len(detection) >= 4
+                         and detection[2] * detection[3] <= frame_area * 0.0015
+                         and detection[1] >= 0.65]
+    if compact_confident:
+        return max(compact_confident, key=lambda item: item[1])
 
     last_index, last_center, _ = previous[-1]
     predicted_x, predicted_y = last_center
@@ -366,7 +450,7 @@ def choose_track(detections, history, frame_width, frame_height, frame_index):
     diagonal = float(np.hypot(frame_width, frame_height))
     radius = min(diagonal * 0.35, max(36.0, diagonal * 0.08 + speed * max(1, frame_index - last_index)))
     nearby = []
-    for center, confidence in detections:
+    for center, confidence in candidates:
         distance = float(np.hypot(center[0] - predicted_x, center[1] - predicted_y))
         if distance <= radius:
             nearby.append((confidence - 0.45 * distance / max(radius, 1), center, confidence))
@@ -443,6 +527,7 @@ async def track_video(video: UploadFile = File(...), sensitivity: int = Form(95)
         frame_count = int(capture.get(cv2.CAP_PROP_FRAME_COUNT))
         points = []
         history = []
+        ball_model_anchors = []
         motion_candidates = []
         tee_candidates = []
         previous_gray = None
@@ -469,7 +554,14 @@ async def track_video(video: UploadFile = File(...), sensitivity: int = Form(95)
             # joined back to the start of the shot.
             if frame_index < max(1, round(frame_count * 0.7)):
                 tee_candidates.extend(tee_ball_candidates(frame, frame_index, width, height))
-            selected = choose_track(detect(frame, confidence_floor), history, width, height, frame_index)
+            detections = detect(frame, confidence_floor)
+            compact_limit = width * height * 0.0015
+            ball_model_anchors.extend(
+                (frame_index, center, confidence)
+                for center, confidence, box_w, box_h in detections
+                if box_w * box_h <= compact_limit and confidence >= max(confidence_floor, 0.45)
+            )
+            selected = choose_track(detections, history, width, height, frame_index)
             if selected:
                 (x, y), confidence = selected
                 points.append((float(x), float(y), float(confidence), False))
@@ -492,10 +584,14 @@ async def track_video(video: UploadFile = File(...), sensitivity: int = Form(95)
                 await asyncio.sleep(0)
             ok, frame = capture.read()
         capture.release()
-        ball_track = select_ball_motion_track(motion_candidates, width, height)
+        ball_track = select_ball_motion_track(motion_candidates, width, height, ball_model_anchors)
         if ball_track:
-            ball_track = extend_ball_motion_track_backward(ball_track, motion_candidates, width, height)
-            ball_track = extend_ball_motion_track(ball_track, motion_candidates, width, height)
+            ball_track = extend_ball_motion_track_backward(
+                ball_track, motion_candidates, width, height, ball_model_anchors
+            )
+            ball_track = extend_ball_motion_track(
+                ball_track, motion_candidates, width, height, ball_model_anchors
+            )
             points = [None] * frame_index
             for i, (x, y, _) in ball_track:
                 points[i] = (x, y, 0.99, False)

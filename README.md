@@ -4,12 +4,12 @@ Fairway is a free golf ball flight tracker for Windows and Mac. It scans every d
 
 ## What it includes
 
-- Automatic golf ball detection for every decoded video frame.
+- Automatic full-frame and zoomed golf-ball searches on every decoded video frame, with detections linked into one flight path.
 - A continuous path, with interpolated points where the detector misses the ball.
 - A desktop interface for Windows x64, Mac Intel, and Apple Silicon.
 - No accounts, subscriptions, analytics, or cloud video processing.
 
-Detection can be less reliable when the ball is tiny, heavily blurred, or hidden. The app reports detections and estimated gaps separately.
+Detection can still miss a ball that is extremely small, heavily blurred, hidden, or outside the frame. No automatic tracker can recover a ball while it is not visible. The app reports detections and estimated gaps separately.
 
 ## Run from source
 

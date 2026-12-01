@@ -8,13 +8,13 @@ const PARTS = [
   "/downloads/mac-apple-silicon-06.part",
   "/downloads/mac-apple-silicon-07.part",
 ];
-const ZIP_SIZE = 97062361;
+const ZIP_SIZE = 97066096;
 const DOWNLOAD_HEADERS = {
   "Content-Type": "application/zip",
   "Content-Disposition": 'attachment; filename="Fairway-macOS-Apple-Silicon.zip"',
   "Content-Length": String(ZIP_SIZE),
   "Cache-Control": "public, max-age=3600",
-  "X-Fairway-Download-Build": "2026-11-30-full-flight-track",
+  "X-Fairway-Download-Build": "2026-12-01-auto-multiscale",
   "X-Content-Type-Options": "nosniff",
 };
 
